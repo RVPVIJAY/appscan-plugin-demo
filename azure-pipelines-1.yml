@@ -12,7 +12,7 @@ pool:
 
 steps:
 - task: Bash@3
-  displayName: 'Verify required utilities'
+  displayName: 'Verify curl and jq on Windows Agent'
   inputs:
     targetType: 'inline'
     script: |
@@ -21,3 +21,6 @@ steps:
 
       echo "Checking jq..."
       jq --version
+
+      echo "Testing jq JSON parsing..."
+      echo '{"status":"success","scanid":"12345"}' | jq -r '.scanid'
