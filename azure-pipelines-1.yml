@@ -1,26 +1,164 @@
-# Starter pipeline
-# Start with a minimal pipeline that you can customize to build and deploy your code.
-# Add steps that build, run tests, deploy, and more:
-# https://aka.ms/yaml
-
 
 trigger:
-- main
+  branches:
+    include:
+      - main
 
 pool:
   name: Default
 
+variables:
+  - group: appscan-plugin-state
+
 steps:
-- task: Bash@3
-  displayName: 'Verify curl and jq on Windows Agent'
-  inputs:
-    targetType: 'inline'
-    script: |
-      echo "Checking curl..."
-      curl --version
+  - checkout: self
 
-      echo "Checking jq..."
-      jq --version
+  # Task 1 - Maven build
+  - task: Maven@3
+    displayName: 'Task 1 - Maven build'
+    inputs:
+      mavenPomFile: 'pom.xml'
+      goals: 'clean package'
+      publishJUnitResults: false
 
-      echo "Testing jq JSON parsing..."
-      echo '{"status":"success","scanid":"12345"}' | jq -r '.scanid'
+  - script: echo APPSCAN_SCAN_ID is [$(APPSCAN_SCAN_ID)]
+    displayName: 'Show scan ID (debug)'
+
+  # First run - no scan ID stored yet
+  - task: HCLAppScanOnCloud@2
+    displayName: 'Task 2 - First SCA scan (plug-in)'
+    condition: and(succeeded(), eq(variables['APPSCAN_SCAN_ID'], 'NONE'))
+    inputs:
+      AppSecTestService: 'appscan360-conn'
+      applications: '$(APPSCAN_APP_ID)'
+      scanname: 'sample-app-sca-baseline-$(Build.BuildNumber)'
+      scantype: 'sca'
+      scanloc: '$(Build.SourcesDirectory)'
+      scanMethod: 'IRX'
+
+  # Extract scan ID and update variable group
+  - task: Bash@3
+    displayName: 'Save scan ID from Task 2 log (first run only)'
+    condition: and(succeeded(), eq(variables['APPSCAN_SCAN_ID'], 'NONE'))
+    env:
+      SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+    inputs:
+      targetType: 'inline'
+      script: |
+        set -euo pipefail
+
+        echo "Starting AppScan scan ID extraction..."
+
+        # 1. Prepare Azure DevOps REST API URL
+        PROJECT_ENCODED=$(printf '%s' "$SYSTEM_TEAMPROJECT" | jq -sRr @uri)
+        BASE="${SYSTEM_COLLECTIONURI}${PROJECT_ENCODED}/_apis"
+
+        AUTH_HEADER="Authorization: Bearer ${SYSTEM_ACCESSTOKEN}"
+
+        # 2. Retrieve this build's logs
+        echo "Retrieving build logs..."
+
+        LOGS_JSON=$(curl -fsS \
+          -H "$AUTH_HEADER" \
+          "${BASE}/build/builds/${BUILD_BUILDID}/logs?api-version=7.1")
+
+        LOG_COUNT=$(echo "$LOGS_JSON" | jq '.value | length')
+
+        echo "Number of build logs: $LOG_COUNT"
+
+        SCAN_ID=""
+
+        # 3. Search logs for the submitted scan UUID
+        for ((i=0; i<LOG_COUNT; i++)); do
+
+          LOG_URL=$(echo "$LOGS_JSON" | jq -r ".value[$i].url")
+
+          echo "Checking build log $((i+1))..."
+
+          LOG_CONTENT=$(curl -fsS \
+            -H "$AUTH_HEADER" \
+            "$LOG_URL")
+
+          MATCH=$(printf '%s\n' "$LOG_CONTENT" |
+            grep -Eo 'Successfully submitted scan:[[:space:]]*[0-9a-fA-F-]{36}' |
+            grep -Eo '[0-9a-fA-F-]{36}' |
+            head -n 1 || true)
+
+          if [ -n "$MATCH" ]; then
+            SCAN_ID="$MATCH"
+            break
+          fi
+        done
+
+        if [ -z "$SCAN_ID" ]; then
+          echo "ERROR: Scan ID not found in build logs."
+          exit 1
+        fi
+
+        echo "Scan ID found: $SCAN_ID"
+
+        # 4. Retrieve the variable group
+        echo "Retrieving variable group..."
+
+        GROUP_JSON=$(curl -fsS \
+          -H "$AUTH_HEADER" \
+          "${BASE}/distributedtask/variablegroups?groupName=appscan-plugin-state&api-version=7.1")
+
+        GROUP_COUNT=$(echo "$GROUP_JSON" | jq '.count')
+
+        if [ "$GROUP_COUNT" -lt 1 ]; then
+          echo "ERROR: Variable group appscan-plugin-state not found."
+          exit 1
+        fi
+
+        # 5. Prepare the updated variable group JSON
+        GROUP=$(echo "$GROUP_JSON" | jq -c \
+          --arg scanId "$SCAN_ID" '
+          .value[0]
+          | .variables.APPSCAN_SCAN_ID =
+              ((.variables.APPSCAN_SCAN_ID // {}) + {value: $scanId})
+          | {
+              id: .id,
+              type: .type,
+              name: .name,
+              description: .description,
+              variables: .variables,
+              variableGroupProjectReferences: .variableGroupProjectReferences
+            }
+        ')
+
+        GROUP_ID=$(echo "$GROUP" | jq -r '.id')
+
+        # 6. Update the variable group
+        echo "Updating variable group..."
+
+        HTTP_CODE=$(curl -sS -o /tmp/appscan-variablegroup-response.json \
+          -w "%{http_code}" \
+          -X PUT \
+          -H "$AUTH_HEADER" \
+          -H "Content-Type: application/json" \
+          --data "$GROUP" \
+          "${BASE}/distributedtask/variablegroups/${GROUP_ID}?api-version=7.1")
+
+        if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+          echo "ERROR: Variable group update failed. HTTP status: $HTTP_CODE"
+          cat /tmp/appscan-variablegroup-response.json
+          exit 1
+        fi
+
+        echo "Successfully updated variable group."
+        echo "APPSCAN_SCAN_ID saved successfully."
+
+  # Later runs - use the stored scan ID
+  - task: HCLAppScanOnCloud@2
+    displayName: 'Task 3 - SCA rescan (plug-in)'
+    condition: and(succeeded(), ne(variables['APPSCAN_SCAN_ID'], 'NONE'))
+    inputs:
+      AppSecTestService: 'appscan360-conn'
+      applications: '$(APPSCAN_APP_ID)'
+      scanname: 'sample-app-sca-rescan-$(Build.BuildNumber)'
+      scantype: 'sca'
+      rescan: true
+      scanid: '$(APPSCAN_SCAN_ID)'
+      scanloc: '$(Build.SourcesDirectory)'
+      scanMethod: 'IRX'
