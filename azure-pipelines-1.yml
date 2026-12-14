@@ -12,14 +12,12 @@ pool:
 
 steps:
 - task: Bash@3
-  displayName: 'Test Git Bash on Windows Agent'
+  displayName: 'Verify required utilities'
   inputs:
     targetType: 'inline'
     script: |
-      echo "Bash execution successful"
-      echo "Bash version:"
-      bash --version
-      echo "Operating system:"
-      uname -a
-      echo "Current directory:"
-      pwd
+      echo "Checking curl..."
+      curl --version
+
+      echo "Checking jq..."
+      jq --version
