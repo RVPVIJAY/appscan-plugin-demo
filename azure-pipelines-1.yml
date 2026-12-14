@@ -21,6 +21,7 @@ steps:
       goals: 'clean package'
       publishJUnitResults: false
 
+  # Display current scan ID
   - script: echo APPSCAN_SCAN_ID is [$(APPSCAN_SCAN_ID)]
     displayName: 'Show scan ID (debug)'
 
@@ -49,10 +50,15 @@ steps:
 
         echo "Starting AppScan scan ID extraction..."
 
-        # 1. Prepare Azure DevOps REST API URL
+        # 1. Get Azure DevOps project details
         PROJECT_ENCODED=$(printf '%s' "$SYSTEM_TEAMPROJECT" | jq -sRr @uri)
-        BASE="${SYSTEM_COLLECTIONURI}${PROJECT_ENCODED}/_apis"
+        PROJECT_ID="$SYSTEM_TEAMPROJECTID"
+        PROJECT_NAME="$SYSTEM_TEAMPROJECT"
 
+        echo "Project Name: $PROJECT_NAME"
+        echo "Project ID: $PROJECT_ID"
+
+        BASE="${SYSTEM_COLLECTIONURI}${PROJECT_ENCODED}/_apis"
         AUTH_HEADER="Authorization: Bearer ${SYSTEM_ACCESSTOKEN}"
 
         # 2. Retrieve this build's logs
@@ -111,23 +117,41 @@ steps:
           exit 1
         fi
 
-        # 5. Prepare the updated variable group JSON
+        # 5. Prepare updated variable group JSON
+        echo "Preparing updated variable group..."
+
         GROUP=$(echo "$GROUP_JSON" | jq -c \
-          --arg scanId "$SCAN_ID" '
+          --arg scanId "$SCAN_ID" \
+          --arg projectId "$PROJECT_ID" \
+          --arg projectName "$PROJECT_NAME" '
           .value[0]
           | .variables.APPSCAN_SCAN_ID =
               ((.variables.APPSCAN_SCAN_ID // {}) + {value: $scanId})
+          | .variableGroupProjectReferences = [
+              {
+                name: .name,
+                projectReference: {
+                  id: $projectId,
+                  name: $projectName
+                }
+              }
+            ]
           | {
               id: .id,
               type: .type,
               name: .name,
               description: .description,
               variables: .variables,
+              providerData: .providerData,
               variableGroupProjectReferences: .variableGroupProjectReferences
             }
         ')
 
         GROUP_ID=$(echo "$GROUP" | jq -r '.id')
+
+        echo "Variable Group ID: $GROUP_ID"
+        echo "Project Reference:"
+        echo "$GROUP" | jq '.variableGroupProjectReferences'
 
         # 6. Update the variable group
         echo "Updating variable group..."
