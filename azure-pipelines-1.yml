@@ -1,0 +1,25 @@
+# Starter pipeline
+# Start with a minimal pipeline that you can customize to build and deploy your code.
+# Add steps that build, run tests, deploy, and more:
+# https://aka.ms/yaml
+
+
+trigger:
+- main
+
+pool:
+  name: Default
+
+steps:
+- task: Bash@3
+  displayName: 'Test Git Bash on Windows Agent'
+  inputs:
+    targetType: 'inline'
+    script: |
+      echo "Bash execution successful"
+      echo "Bash version:"
+      bash --version
+      echo "Operating system:"
+      uname -a
+      echo "Current directory:"
+      pwd
